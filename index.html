@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src blob:">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src blob: https://excel-export.jaymarcatapang.workers.dev">
 <title>Export to Excel</title>
 <style>
   :root { color-scheme: light; }
@@ -265,7 +265,7 @@ async function buildXlsx(columns, rows, opts) {
     const workbookXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
         `<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">` +
         `<sheets><sheet name="${esc(sheetName)}" sheetId="1" r:id="rId1"/></sheets>` +
-        `<definedNames><definedName name="_xlnm._FilterDatabase" localSheetId="0" hidden="1">${esc(quotedName)}!$A$1:${lastCol}${lastRow}</definedName></definedNames>` +
+        `<definedNames><definedName name="_xlnm._FilterDatabase" localSheetId="0" hidden="1">${esc(quotedName)}!$A$1:$${lastCol}$${lastRow}</definedName></definedNames>` +
         `</workbook>`;
     const stylesXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
         `<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">` +
@@ -393,6 +393,26 @@ async function decodePayload(s) {
  * Nothing is uploaded anywhere; the page loads no external scripts.
  */
 const $ = (id) => document.getElementById(id);
+/** Short-link store (Cloudflare Worker); filled in by build.mjs from export-page/config.json. */
+const SHORT_LINK_SERVICE = "https://excel-export.jaymarcatapang.workers.dev";
+/** "#k=<key>" = short link (fetch the table from the store); anything else = table inside the link. */
+async function readHash(hash) {
+    const m = /^k=([A-Za-z0-9]{8,32})$/.exec(hash);
+    if (!m) {
+        return hash;
+    }
+    if (!/^https:\/\//.test(SHORT_LINK_SERVICE)) {
+        throw new Error("This page isn't configured for short links.");
+    }
+    const res = await fetch(`${SHORT_LINK_SERVICE}/e/${m[1]}`, { cache: "no-store" });
+    if (res.status === 404) {
+        throw new Error("This export link has expired (links last 10 minutes).");
+    }
+    if (!res.ok) {
+        throw new Error(`The export service answered ${res.status}.`);
+    }
+    return (await res.text()).trim();
+}
 function show(state, title, detail) {
     document.body.className = state;
     $("title").textContent = title;
@@ -407,7 +427,7 @@ async function run() {
     // Drop the (large) data from the address bar and browser history.
     history.replaceState(null, "", location.pathname + location.search);
     try {
-        const p = await decodePayload(hash);
+        const p = await decodePayload(await readHash(hash));
         const cols = p.cols.map(c => ({ name: String(c.n), kind: c.k, numFmt: c.f, width: Number(c.w) || 12 }));
         const rows = p.rows;
         const bytes = await buildXlsx(cols, rows, { sheetName: p.sheet, headerFill: p.hf, headerFont: p.ht });
