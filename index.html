@@ -1,0 +1,434 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src blob:">
+<title>Export to Excel</title>
+<style>
+  :root { color-scheme: light; }
+  body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+         background: #F5F5F3; font-family: "Segoe UI", system-ui, sans-serif; color: #252423; }
+  .card { background: #FFFFFF; border: 1px solid #E1DFDD; border-radius: 8px; padding: 28px 32px; max-width: 460px;
+          box-shadow: 0 2px 8px rgba(0,0,0,0.06); text-align: center; }
+  .icon { width: 44px; height: 44px; border-radius: 8px; background: #107C41; color: #FFFFFF; font-weight: 700;
+          font-size: 22px; line-height: 44px; margin: 0 auto 14px; }
+  h1 { font-size: 18px; margin: 0 0 8px; font-weight: 600; }
+  p { font-size: 13px; color: #605E5C; margin: 0 0 18px; line-height: 1.45; }
+  a.btn { display: none; background: #107C41; color: #FFFFFF; text-decoration: none; border-radius: 4px;
+          padding: 8px 16px; font-size: 13px; font-weight: 600; }
+  a.btn:hover { background: #0B5A2F; }
+  .ready a.btn { display: inline-block; }
+  .error .icon { background: #A4262C; }
+  .note { margin-top: 18px; font-size: 11px; color: #8A8886; }
+</style>
+</head>
+<body class="working">
+  <div class="card">
+    <div class="icon">X</div>
+    <h1 id="title">Preparing your Excel file&hellip;</h1>
+    <p id="detail">This only takes a moment.</p>
+    <a id="download" class="btn" href="#">Download</a>
+    <div class="note">The file is created in your browser. Your data isn't uploaded anywhere.</div>
+  </div>
+  <script>
+(function () {
+"use strict";
+// ---- src/xlsx.ts
+const encoder = new TextEncoder();
+// ---------------------------------------------------------------- helpers
+// eslint-disable-next-line no-control-regex
+const INVALID_XML = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/g;
+function esc(s) {
+    return s.replace(INVALID_XML, "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+}
+function colLetter(index) {
+    let n = index + 1;
+    let s = "";
+    while (n > 0) {
+        const m = (n - 1) % 26;
+        s = String.fromCharCode(65 + m) + s;
+        n = Math.floor((n - 1) / 26);
+    }
+    return s;
+}
+function argb(hex, fallback) {
+    const m = /^#?([0-9a-fA-F]{6})$/.exec((hex || "").trim());
+    return "FF" + (m ? m[1] : fallback).toUpperCase();
+}
+/** Excel serial date (1900 system) from a JS Date, using local wall-clock time. */
+function excelSerial(d) {
+    const utc = Date.UTC(d.getFullYear(), d.getMonth(), d.getDate(), d.getHours(), d.getMinutes(), d.getSeconds(), d.getMilliseconds());
+    return utc / 86400000 + 25569;
+}
+function safeSheetName(name) {
+    const cleaned = (name || "").replace(/[[\]:*?/\\]/g, " ").replace(/^'+|'+$/g, "").trim().slice(0, 31);
+    return cleaned || "Data";
+}
+// ---------------------------------------------------------------- zip
+let crcTable = null;
+function crc32(data) {
+    if (!crcTable) {
+        crcTable = new Uint32Array(256);
+        for (let n = 0; n < 256; n++) {
+            let c = n;
+            for (let k = 0; k < 8; k++) {
+                c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1;
+            }
+            crcTable[n] = c >>> 0;
+        }
+    }
+    let crc = 0xFFFFFFFF;
+    for (let i = 0; i < data.length; i++) {
+        crc = crcTable[(crc ^ data[i]) & 0xFF] ^ (crc >>> 8);
+    }
+    return (crc ^ 0xFFFFFFFF) >>> 0;
+}
+/** Raw DEFLATE via the browser's CompressionStream; null if unavailable (then the file is stored uncompressed). */
+async function deflateRaw(data) {
+    try {
+        if (typeof CompressionStream === "undefined") {
+            return null;
+        }
+        const stream = new Blob([data]).stream().pipeThrough(new CompressionStream("deflate-raw"));
+        const buf = await new Response(stream).arrayBuffer();
+        return new Uint8Array(buf);
+    }
+    catch {
+        return null;
+    }
+}
+function concat(parts) {
+    const total = parts.reduce((s, p) => s + p.length, 0);
+    const out = new Uint8Array(total);
+    let o = 0;
+    for (const p of parts) {
+        out.set(p, o);
+        o += p.length;
+    }
+    return out;
+}
+async function zip(files) {
+    const now = new Date();
+    const dosTime = (now.getHours() << 11) | (now.getMinutes() << 5) | Math.floor(now.getSeconds() / 2);
+    const dosDate = ((now.getFullYear() - 1980) << 9) | ((now.getMonth() + 1) << 5) | now.getDate();
+    const parts = [];
+    const central = [];
+    let offset = 0;
+    for (const f of files) {
+        const nameBytes = encoder.encode(f.name);
+        const raw = encoder.encode(f.text);
+        const crc = crc32(raw);
+        const deflated = await deflateRaw(raw);
+        const method = deflated ? 8 : 0;
+        const body = deflated || raw;
+        const lh = new DataView(new ArrayBuffer(30));
+        lh.setUint32(0, 0x04034b50, true);
+        lh.setUint16(4, 20, true);
+        lh.setUint16(6, 0x0800, true); // UTF-8 names
+        lh.setUint16(8, method, true);
+        lh.setUint16(10, dosTime, true);
+        lh.setUint16(12, dosDate, true);
+        lh.setUint32(14, crc, true);
+        lh.setUint32(18, body.length, true);
+        lh.setUint32(22, raw.length, true);
+        lh.setUint16(26, nameBytes.length, true);
+        lh.setUint16(28, 0, true);
+        parts.push(new Uint8Array(lh.buffer), nameBytes, body);
+        const ch = new DataView(new ArrayBuffer(46));
+        ch.setUint32(0, 0x02014b50, true);
+        ch.setUint16(4, 20, true);
+        ch.setUint16(6, 20, true);
+        ch.setUint16(8, 0x0800, true);
+        ch.setUint16(10, method, true);
+        ch.setUint16(12, dosTime, true);
+        ch.setUint16(14, dosDate, true);
+        ch.setUint32(16, crc, true);
+        ch.setUint32(20, body.length, true);
+        ch.setUint32(24, raw.length, true);
+        ch.setUint16(28, nameBytes.length, true);
+        ch.setUint32(42, offset, true);
+        central.push(new Uint8Array(ch.buffer), nameBytes);
+        offset += 30 + nameBytes.length + body.length;
+    }
+    const cd = concat(central);
+    const end = new DataView(new ArrayBuffer(22));
+    end.setUint32(0, 0x06054b50, true);
+    end.setUint16(8, files.length, true);
+    end.setUint16(10, files.length, true);
+    end.setUint32(12, cd.length, true);
+    end.setUint32(16, offset, true);
+    return concat([...parts, cd, new Uint8Array(end.buffer)]);
+}
+/** URL-safe base64 without padding (for putting data in a link's #fragment). */
+function toBase64Url(bytes) {
+    return toBase64(bytes).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+function toBase64(bytes) {
+    let bin = "";
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+        bin += String.fromCharCode.apply(null, Array.from(bytes.subarray(i, i + chunk)));
+    }
+    return btoa(bin);
+}
+// ---------------------------------------------------------------- workbook
+async function buildXlsx(columns, rows, opts) {
+    const sheetName = safeSheetName(opts.sheetName);
+    const lastCol = colLetter(Math.max(columns.length, 1) - 1);
+    const lastRow = rows.length + 1;
+    // Styles: 0 = default, 1 = header, 2.. = one per distinct number format
+    const fmtIds = new Map(); // format code -> numFmtId
+    const fmtStyle = new Map(); // format code -> cellXfs index
+    const builtin = { "0": 1, "0.00": 2, "#,##0": 3, "#,##0.00": 4, "0%": 9, "0.00%": 10 };
+    const xfs = [
+        `<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>`,
+        `<xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment vertical="center" wrapText="1"/></xf>`
+    ];
+    const numFmts = [];
+    let nextFmt = 164;
+    const styleFor = (code) => {
+        if (!code) {
+            return 0;
+        }
+        let s = fmtStyle.get(code);
+        if (s !== undefined) {
+            return s;
+        }
+        let id = builtin[code] ?? fmtIds.get(code);
+        if (id === undefined) {
+            id = nextFmt++;
+            fmtIds.set(code, id);
+            numFmts.push(`<numFmt numFmtId="${id}" formatCode="${esc(code)}"/>`);
+        }
+        s = xfs.length;
+        xfs.push(`<xf numFmtId="${id}" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>`);
+        fmtStyle.set(code, s);
+        return s;
+    };
+    const colStyles = columns.map(c => styleFor(c.numFmt));
+    const letters = columns.map((_, i) => colLetter(i));
+    // Sheet data
+    const out = [];
+    out.push(`<row r="1" ht="30" customHeight="1">`);
+    columns.forEach((c, i) => {
+        out.push(`<c r="${letters[i]}1" t="inlineStr" s="1"><is><t xml:space="preserve">${esc(c.name)}</t></is></c>`);
+    });
+    out.push(`</row>`);
+    for (let r = 0; r < rows.length; r++) {
+        const rn = r + 2;
+        const row = rows[r];
+        const cells = [];
+        for (let i = 0; i < columns.length; i++) {
+            const v = row[i];
+            if (v === null || v === undefined || v === "") {
+                continue;
+            }
+            const ref = letters[i] + rn;
+            const s = colStyles[i];
+            const sAttr = s ? ` s="${s}"` : "";
+            if (typeof v === "number") {
+                if (isFinite(v)) {
+                    cells.push(`<c r="${ref}"${sAttr}><v>${v}</v></c>`);
+                }
+            }
+            else if (typeof v === "boolean") {
+                cells.push(`<c r="${ref}" t="b"><v>${v ? 1 : 0}</v></c>`);
+            }
+            else if (v instanceof Date) {
+                if (!isNaN(v.getTime())) {
+                    cells.push(`<c r="${ref}"${sAttr}><v>${excelSerial(v)}</v></c>`);
+                }
+            }
+            else {
+                const text = String(v).slice(0, 32767);
+                cells.push(`<c r="${ref}" t="inlineStr"><is><t xml:space="preserve">${esc(text)}</t></is></c>`);
+            }
+        }
+        out.push(`<row r="${rn}">${cells.join("")}</row>`);
+    }
+    const cols = columns.map((c, i) => `<col min="${i + 1}" max="${i + 1}" width="${Math.round(c.width * 10) / 10}" customWidth="1"/>`).join("");
+    const sheetXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+        `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">` +
+        `<sheetViews><sheetView workbookViewId="0" tabSelected="1"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/><selection pane="bottomLeft" activeCell="A2" sqref="A2"/></sheetView></sheetViews>` +
+        `<sheetFormatPr defaultRowHeight="15"/>` +
+        (cols ? `<cols>${cols}</cols>` : "") +
+        `<sheetData>${out.join("")}</sheetData>` +
+        `<autoFilter ref="A1:${lastCol}${lastRow}"/>` +
+        `</worksheet>`;
+    const quotedName = "'" + sheetName.replace(/'/g, "''") + "'";
+    const workbookXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+        `<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">` +
+        `<sheets><sheet name="${esc(sheetName)}" sheetId="1" r:id="rId1"/></sheets>` +
+        `<definedNames><definedName name="_xlnm._FilterDatabase" localSheetId="0" hidden="1">${esc(quotedName)}!$A$1:${lastCol}${lastRow}</definedName></definedNames>` +
+        `</workbook>`;
+    const stylesXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+        `<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">` +
+        (numFmts.length ? `<numFmts count="${numFmts.length}">${numFmts.join("")}</numFmts>` : "") +
+        `<fonts count="2">` +
+        `<font><sz val="11"/><name val="Calibri"/><family val="2"/></font>` +
+        `<font><b/><sz val="11"/><color rgb="${argb(opts.headerFont, "000000")}"/><name val="Calibri"/><family val="2"/></font>` +
+        `</fonts>` +
+        `<fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill>` +
+        `<fill><patternFill patternType="solid"><fgColor rgb="${argb(opts.headerFill, "F3F2F1")}"/><bgColor indexed="64"/></patternFill></fill></fills>` +
+        `<borders count="2"><border><left/><right/><top/><bottom/><diagonal/></border>` +
+        `<border><left/><right/><top/><bottom style="thin"><color rgb="FFA6A6A6"/></bottom><diagonal/></border></borders>` +
+        `<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>` +
+        `<cellXfs count="${xfs.length}">${xfs.join("")}</cellXfs>` +
+        `<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>` +
+        `</styleSheet>`;
+    const contentTypes = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+        `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">` +
+        `<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>` +
+        `<Default Extension="xml" ContentType="application/xml"/>` +
+        `<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>` +
+        `<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>` +
+        `<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>` +
+        `</Types>`;
+    const rootRels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+        `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
+        `<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>` +
+        `</Relationships>`;
+    const workbookRels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+        `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
+        `<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>` +
+        `<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>` +
+        `</Relationships>`;
+    return zip([
+        { name: "[Content_Types].xml", text: contentTypes },
+        { name: "_rels/.rels", text: rootRels },
+        { name: "xl/workbook.xml", text: workbookXml },
+        { name: "xl/_rels/workbook.xml.rels", text: workbookRels },
+        { name: "xl/styles.xml", text: stylesXml },
+        { name: "xl/worksheets/sheet1.xml", text: sheetXml }
+    ]);
+}
+// ---------------------------------------------------------------- format mapping
+/** Convert a Power BI format string into a safe Excel number format code. */
+function excelNumberFormat(pbiFormat, kind, hasFraction, hasTime) {
+    const fmt = (pbiFormat || "").trim();
+    if (kind === "date" || kind === "datetime") {
+        if (fmt && /^[dmyhsHMS\s/\-.:,]+$/.test(fmt) && /[dmy]/i.test(fmt)) {
+            return fmt.replace(/H/g, "h").replace(/S/g, "s");
+        }
+        return hasTime ? "yyyy-mm-dd hh:mm" : "yyyy-mm-dd";
+    }
+    if (kind !== "number") {
+        return undefined;
+    }
+    if (!fmt || /^(G|General|General Number)$/i.test(fmt)) {
+        return hasFraction ? "#,##0.00" : "#,##0";
+    }
+    const first = fmt.split(";")[0];
+    const decPart = /\.([0#]+)/.exec(first);
+    const decimals = decPart ? (decPart[1].match(/0/g) || []).length : 0;
+    const dec = decimals > 0 ? "." + "0".repeat(Math.min(decimals, 10)) : "";
+    if (first.indexOf("%") >= 0) {
+        return "0" + dec + "%";
+    }
+    const grouping = /[#0],[#0]/.test(first) || /^[^0#]*#,/.test(first);
+    const core = (grouping ? "#,##0" : "0") + dec;
+    // Keep a leading currency symbol such as $, ₱, €, £, ¥ or "PHP "
+    const lead = first.slice(0, first.search(/[#0]/)).replace(/["\\]/g, "").trim();
+    if (lead && lead.length <= 4 && !/[;@*_]/.test(lead)) {
+        const quoted = "\"" + lead.replace(/"/g, "") + "\"";
+        return quoted + core + ";-" + quoted + core;
+    }
+    return core;
+}
+
+// ---- src/payload.ts
+/**
+ * Data handed from the visual to the export page inside the link's #fragment.
+ * The fragment is never sent to a web server: it stays in the viewer's browser.
+ *
+ * Encoding: "z" + base64url(deflate-raw(JSON))   (or "j" + base64url(JSON) if compression is unavailable)
+ */
+async function encodePayload(p) {
+    const json = new TextEncoder().encode(JSON.stringify(p));
+    const z = await deflateRaw(json);
+    return z ? "z" + toBase64Url(z) : "j" + toBase64Url(json);
+}
+function fromBase64Url(s) {
+    const b64 = s.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((s.length + 3) % 4);
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+        out[i] = bin.charCodeAt(i);
+    }
+    return out;
+}
+async function inflateRaw(data) {
+    const stream = new Blob([data]).stream().pipeThrough(new DecompressionStream("deflate-raw"));
+    return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+async function decodePayload(s) {
+    const mode = s.charAt(0);
+    const raw = fromBase64Url(s.slice(1));
+    let bytes;
+    if (mode === "z") {
+        bytes = await inflateRaw(raw);
+    }
+    else if (mode === "j") {
+        bytes = raw;
+    }
+    else {
+        throw new Error("Unrecognised export link.");
+    }
+    const p = JSON.parse(new TextDecoder().decode(bytes));
+    if (!p || p.v !== 1 || !Array.isArray(p.cols) || !Array.isArray(p.rows)) {
+        throw new Error("The export link is incomplete or from a newer version.");
+    }
+    return p;
+}
+
+// ---- export-page/page.ts
+/**
+ * Export page: reads the table from the link's #fragment, builds the .xlsx in the browser and downloads it.
+ * Nothing is uploaded anywhere; the page loads no external scripts.
+ */
+const $ = (id) => document.getElementById(id);
+function show(state, title, detail) {
+    document.body.className = state;
+    $("title").textContent = title;
+    $("detail").textContent = detail;
+}
+async function run() {
+    const hash = location.hash.slice(1);
+    if (!hash) {
+        show("error", "No data to export", "Open this page from the Export to Excel button in the Power BI report.");
+        return;
+    }
+    // Drop the (large) data from the address bar and browser history.
+    history.replaceState(null, "", location.pathname + location.search);
+    try {
+        const p = await decodePayload(hash);
+        const cols = p.cols.map(c => ({ name: String(c.n), kind: c.k, numFmt: c.f, width: Number(c.w) || 12 }));
+        const rows = p.rows;
+        const bytes = await buildXlsx(cols, rows, { sheetName: p.sheet, headerFill: p.hf, headerFont: p.ht });
+        const name = (String(p.file || "Export.xlsx").replace(/[\\/:*?"<>|]+/g, " ").trim() || "Export").replace(/(\.xlsx)?$/i, ".xlsx");
+        const blob = new Blob([bytes], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
+        const url = URL.createObjectURL(blob);
+        const link = $("download");
+        link.href = url;
+        link.download = name;
+        link.textContent = "Download " + name;
+        show("ready", "Your Excel file is ready", `${p.rows.length.toLocaleString()} rows · ${p.cols.length} columns. If the download didn't start, click the button below. You can close this tab afterwards.`);
+        link.click();
+    }
+    catch (e) {
+        show("error", "Couldn't create the Excel file", (e instanceof Error ? e.message : String(e)) +
+            " Try exporting again from the report. Very large tables may need filtering first.");
+    }
+}
+void run();
+
+})();
+  </script>
+</body>
+</html>
